@@ -1,0 +1,91 @@
+name: Eval job benchmark
+
+# Times the CI eval job in fresh runners.
+#   scope all: every system in one job, as CI ran it before the per-system split
+#   scope x86: one system, as CI runs it today
+#   daemon:    no disk, multi-user Nix
+#   single:    no disk, single-user Nix
+#   disk:      the "tuned" disk from the sticky disk benchmark, mounted read-only, single-user Nix
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - sticky-bench
+
+permissions:
+  contents: read
+
+env:
+  NIX_CONF: |
+    always-allow-substitutes = true
+    extra-experimental-features = flakes nix-command
+    extra-substituters = https://nix-postgres-artifacts.s3.amazonaws.com
+    extra-trusted-public-keys = nix-postgres-artifacts:dGZlQOvKcNEjvT7QEAJbcV6b6uk7VF/hWMjhYleiaLI=
+    max-jobs = 5
+    build-dir = /var/lib/nix-builds
+
+jobs:
+  eval:
+    name: ${{ matrix.scope }} ${{ matrix.variant }} run ${{ matrix.rep }}
+    runs-on: blacksmith-32vcpu-ubuntu-2404
+    strategy:
+      fail-fast: false
+      matrix:
+        scope: [all, x86]
+        variant: [daemon, single, disk]
+        rep: [1, 2, 3]
+    env:
+      SYSTEM_ARGS: ${{ matrix.scope == 'x86' && '--system x86_64-linux' || '' }}
+    steps:
+      - name: Checkout Repo
+        uses: actions/checkout@v7.0.1
+
+      - name: Mount nix store disk
+        if: matrix.variant == 'disk'
+        uses: useblacksmith/stickydisk@v1.8.0
+        with:
+          key: bench-nix-store-tuned-${{ runner.arch }}
+          path: /nix
+          commit: false
+
+      - name: Install nix (install-nix action)
+        if: matrix.variant != 'disk'
+        uses: ./.github/actions/install-nix
+        with:
+          single-user: ${{ matrix.variant == 'single' }}
+
+      - name: Own mountpoint
+        if: matrix.variant == 'disk'
+        run: |
+          sudo chown "$(id -u):$(id -g)" /nix
+          sudo install -d -o "$(id -u)" -g "$(id -g)" /var/lib/nix-builds
+
+      - name: Install nix (single-user)
+        if: matrix.variant == 'disk'
+        uses: nixbuild/nix-quick-install-action@9f63be77f412a248c9d9a65a4c82cf066cdf8f0c # v35
+        with:
+          nix_conf: ${{ env.NIX_CONF }}
+
+      - name: Get eval tool
+        run: |
+          before=$(ls /nix/store | wc -l)
+          nix build --no-link .#github-matrix
+          echo "store paths added: $(( $(ls /nix/store | wc -l) - before ))"
+
+      - name: Eval
+        run: |
+          before=$(ls /nix/store | wc -l)
+          # shellcheck disable=SC2086
+          nix run .#github-matrix -- $SYSTEM_ARGS --eval-output=eval.json checks legacyPackages >/dev/null
+          echo "store paths added: $(( $(ls /nix/store | wc -l) - before ))"
+          echo "eval.json lines: $(wc -l <eval.json)"
+
+      - name: Build matrix from eval
+        run: |
+          # shellcheck disable=SC2086
+          nix run .#github-matrix -- $SYSTEM_ARGS --eval-input checks legacyPackages <eval.json >/dev/null
+
+      - name: Stop nix daemon
+        if: always() && matrix.variant == 'daemon'
+        run: sudo systemctl stop nix-daemon.socket nix-daemon.service || true

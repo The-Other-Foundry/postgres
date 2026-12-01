@@ -9,9 +9,6 @@ name: Sticky disk benchmark
 
 on:
   workflow_dispatch:
-  push:
-    branches:
-      - sticky-bench
 
 permissions:
   contents: read
