@@ -116,7 +116,7 @@ jobs:
         rep: [1, 2, 3]
     env:
       # light: a small C extension. heavy: a Rust extension, which needs the Rust toolchain.
-      ATTR: ${{ matrix.workload == 'light' && 'psql_17.exts.pgvector' || 'psql_17.exts.pg_graphql' }}
+      EXT: ${{ matrix.workload == 'light' && 'vector' || 'pg_graphql' }}
     steps:
       - name: Checkout Repo
         uses: actions/checkout@v7.0.1
@@ -156,15 +156,27 @@ jobs:
         if: matrix.workload == 'eval'
         run: nix run .#github-matrix -- --system "$SYSTEM" --eval-output=eval.json checks legacyPackages
 
-      - name: Fetch build inputs
-        if: matrix.workload != 'eval'
-        run: nix print-dev-env ".#$ATTR" >/dev/null
-
-      - name: Fetch output and rebuild
+      - name: Resolve derivation
         if: matrix.workload != 'eval'
         run: |
-          nix build --no-link ".#$ATTR"
-          nix build --no-link --rebuild ".#$ATTR"
+          set -euo pipefail
+          drv=$(nix eval --raw ".#legacyPackages.$SYSTEM.psql_17.exts.$EXT.perVersion" \
+            --apply 'p: let l = builtins.attrValues p; in (builtins.elemAt l (builtins.length l - 1)).drvPath')
+          echo "DRV=$drv" >>"$GITHUB_ENV"
+          echo "$drv"
+
+      - name: Fetch build inputs
+        if: matrix.workload != 'eval'
+        run: |
+          set -euo pipefail
+          before=$(ls /nix/store | wc -l)
+          nix-store --query --references "$DRV" | grep '\.drv$' | sed 's/$/^*/' | xargs nix build --no-link
+          nix-store --query --references "$DRV" | grep -v '\.drv$' | xargs --no-run-if-empty nix-store --realise >/dev/null
+          echo "store paths added: $(( $(ls /nix/store | wc -l) - before ))"
+
+      - name: Build from source
+        if: matrix.workload != 'eval'
+        run: nix build --no-link --option substitute false "$DRV^*"
 
       - name: Stop nix daemon
         if: always() && matrix.variant == 'multi'
