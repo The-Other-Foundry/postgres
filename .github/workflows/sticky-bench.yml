@@ -1,0 +1,171 @@
+name: Sticky disk benchmark
+
+# Compares CI setup cost with and without a sticky disk at /nix.
+#   baseline: no disk, the install-nix action as CI uses it today
+#   multi:    disk + multi-user Nix, the shape of supabase/postgres#2729
+#   quick:    disk + single-user nix-quick-install-action
+#   tuned:    quick, with the flake inputs and the github-matrix tool also kept on the disk
+# The seed job fills each disk and commits it. The measure jobs mount it read-only in fresh runners.
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - sticky-bench
+
+permissions:
+  contents: read
+
+env:
+  SYSTEM: x86_64-linux
+  NIX_CONF: |
+    always-allow-substitutes = true
+    extra-experimental-features = flakes nix-command
+    extra-substituters = https://nix-postgres-artifacts.s3.amazonaws.com
+    extra-trusted-public-keys = nix-postgres-artifacts:dGZlQOvKcNEjvT7QEAJbcV6b6uk7VF/hWMjhYleiaLI=
+    max-jobs = 5
+    build-dir = /var/lib/nix-builds
+
+jobs:
+  seed:
+    name: seed (${{ matrix.variant }})
+    runs-on: blacksmith-8vcpu-ubuntu-2404
+    concurrency: sticky-bench-seed-${{ matrix.variant }}
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [multi, quick, tuned]
+    steps:
+      - name: Checkout Repo
+        uses: actions/checkout@v7.0.1
+
+      - name: Mount nix store disk
+        uses: useblacksmith/stickydisk@v1.8.0
+        with:
+          key: bench-nix-store-${{ matrix.variant }}-${{ runner.arch }}
+          path: /nix
+
+      - name: Disk state
+        run: |
+          echo "store paths before install: $(ls /nix/store 2>/dev/null | wc -l)"
+          df -h /nix
+
+      - name: Install nix (multi-user)
+        if: matrix.variant == 'multi'
+        uses: ./.github/actions/install-nix
+
+      - name: Own mountpoint
+        if: matrix.variant != 'multi'
+        run: |
+          sudo chown "$(id -u):$(id -g)" /nix
+          sudo install -d -o "$(id -u)" -g "$(id -g)" /var/lib/nix-builds
+
+      - name: Install nix (single-user)
+        if: matrix.variant != 'multi'
+        uses: nixbuild/nix-quick-install-action@9f63be77f412a248c9d9a65a4c82cf066cdf8f0c # v35
+        with:
+          nix_conf: ${{ env.NIX_CONF }}
+
+      - name: Substitute build inputs onto the disk
+        env:
+          VARIANT: ${{ matrix.variant }}
+        run: |
+          set -euo pipefail
+          maybesudo=
+          if [[ $VARIANT == multi ]]; then
+            maybesudo=sudo
+          fi
+          roots=/nix/var/nix/gcroots/ci
+          paths=$RUNNER_TEMP/paths
+
+          nix eval --json ".#ciBuildInputs.$SYSTEM" | jq --raw-output '.[]' >"$paths"
+          if [[ $VARIANT == tuned ]]; then
+            nix flake archive --json | jq --raw-output '.. | .path? // empty' | sort -u >>"$paths"
+            nix build --no-link --print-out-paths .#github-matrix >>"$paths"
+          fi
+          echo "paths to keep: $(wc -l <"$paths")"
+
+          xargs --arg-file="$paths" nix build --max-jobs 0 --keep-going --no-link \
+            || echo "::warning::some build inputs could not be substituted"
+
+          $maybesudo rm -rf "$roots"
+          $maybesudo mkdir -p "$roots"
+          # Skip paths that could not be substituted.
+          while read -r path; do
+            if [[ -e $path ]]; then
+              $maybesudo ln --symbolic --target-directory="$roots" "$path"
+            fi
+          done <"$paths"
+          nix store gc
+          echo "store paths after gc: $(ls /nix/store | wc -l)"
+          du -sh /nix/store
+
+      - name: Stop nix daemon
+        if: always() && matrix.variant == 'multi'
+        run: sudo systemctl stop nix-daemon.socket nix-daemon.service
+
+  measure:
+    name: ${{ matrix.workload }} ${{ matrix.variant }} run ${{ matrix.rep }}
+    needs: seed
+    runs-on: ${{ matrix.workload == 'eval' && 'blacksmith-32vcpu-ubuntu-2404' || 'blacksmith-8vcpu-ubuntu-2404' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [baseline, multi, quick, tuned]
+        workload: [eval, light, heavy]
+        rep: [1, 2, 3]
+    env:
+      # light: a small C extension. heavy: a Rust extension, which needs the Rust toolchain.
+      ATTR: ${{ matrix.workload == 'light' && 'psql_17.exts.pgvector' || 'psql_17.exts.pg_graphql' }}
+    steps:
+      - name: Checkout Repo
+        uses: actions/checkout@v7.0.1
+
+      - name: Mount nix store disk
+        if: matrix.variant != 'baseline'
+        uses: useblacksmith/stickydisk@v1.8.0
+        with:
+          key: bench-nix-store-${{ matrix.variant }}-${{ runner.arch }}
+          path: /nix
+          commit: false
+
+      - name: Disk state
+        run: |
+          echo "store paths before install: $(ls /nix/store 2>/dev/null | wc -l)"
+
+      - name: Install nix (install-nix action)
+        if: matrix.variant == 'baseline' || matrix.variant == 'multi'
+        uses: ./.github/actions/install-nix
+        with:
+          # CI installs single-user in the eval job only. The multi variant needs the daemon.
+          single-user: ${{ matrix.variant == 'baseline' && matrix.workload == 'eval' }}
+
+      - name: Own mountpoint
+        if: matrix.variant == 'quick' || matrix.variant == 'tuned'
+        run: |
+          sudo chown "$(id -u):$(id -g)" /nix
+          sudo install -d -o "$(id -u)" -g "$(id -g)" /var/lib/nix-builds
+
+      - name: Install nix (single-user)
+        if: matrix.variant == 'quick' || matrix.variant == 'tuned'
+        uses: nixbuild/nix-quick-install-action@9f63be77f412a248c9d9a65a4c82cf066cdf8f0c # v35
+        with:
+          nix_conf: ${{ env.NIX_CONF }}
+
+      - name: Eval
+        if: matrix.workload == 'eval'
+        run: nix run .#github-matrix -- --system "$SYSTEM" --eval-output=eval.json checks legacyPackages
+
+      - name: Fetch build inputs
+        if: matrix.workload != 'eval'
+        run: nix print-dev-env ".#$ATTR" >/dev/null
+
+      - name: Fetch output and rebuild
+        if: matrix.workload != 'eval'
+        run: |
+          nix build --no-link ".#$ATTR"
+          nix build --no-link --rebuild ".#$ATTR"
+
+      - name: Stop nix daemon
+        if: always() && matrix.variant == 'multi'
+        run: sudo systemctl stop nix-daemon.socket nix-daemon.service || true
